@@ -99,6 +99,18 @@ class _MultiPageTransport(httpx.BaseTransport):
         return resp
 
 
+class _SequenceTransport(httpx.BaseTransport):
+    """Transport that returns responses in order and records every request."""
+
+    def __init__(self, responses: list[httpx.Response]) -> None:
+        self._responses = responses
+        self.requests: list[httpx.Request] = []
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        return self._responses[min(len(self.requests) - 1, len(self._responses) - 1)]
+
+
 class _RecordingTransport(httpx.BaseTransport):
     """Transport that records the request and returns a fixed response."""
 
@@ -359,10 +371,10 @@ class TestNormalizeDeal:
         normalized = self.connector._normalize_deal(self._pg_deal())
         assert normalized["geo_targets"] == "US, CA"
 
-    def test_geo_targets_collected_from_domain_key(self):
-        """targeting[].keyName='domain' also counts as a geo key."""
+    def test_domain_key_not_collected_as_geo(self):
+        """targeting[].keyName='domain' is inventory targeting, so it stays out of geo_targets."""
         normalized = self.connector._normalize_deal(self._paused_deal())
-        assert normalized["geo_targets"] == "example.com"
+        assert normalized["geo_targets"] is None
 
     def test_empty_targeting_gives_none_geo_targets(self):
         """Empty targeting array → geo_targets is None."""
@@ -507,6 +519,20 @@ class TestFetchDealsRequestParams:
         connector.fetch_deals(status="active")
         assert transport.last_request is not None
         assert "status=active" in str(transport.last_request.url)
+
+    def test_status_filter_sent_lowercase(self):
+        """A mixed-case status is accepted and sent lowercased."""
+        connector, transport = self._recording_connector()
+        connector.fetch_deals(status="Auto-Paused")
+        assert transport.last_request is not None
+        assert transport.last_request.url.params["status"] == "auto-paused"
+
+    def test_status_filter_all_any_case_sends_no_param(self):
+        """status="ALL" means no filter, like "all"."""
+        connector, transport = self._recording_connector()
+        connector.fetch_deals(status="ALL")
+        assert transport.last_request is not None
+        assert "status" not in transport.last_request.url.params
 
     def test_invalid_status_filter_raises_value_error(self):
         """An unrecognized status filter raises ValueError before any request."""
@@ -653,7 +679,7 @@ class TestFetchDealsPagination:
     """Tests for multi-page fetch behavior, driven by totalCount."""
 
     def test_fetches_multiple_pages(self):
-        """fetch_deals() follows pagination until pageOffset*pageSize >= totalCount."""
+        """fetch_deals() follows pagination until deals received >= totalCount."""
 
         def _deal(external_id: str) -> dict[str, Any]:
             return {
@@ -681,6 +707,36 @@ class TestFetchDealsPagination:
         result = connector.fetch_deals(page_size=2)
         assert result.successful == 3
         assert len(result.deals) == 3
+
+    def test_server_clamped_page_size_imports_every_deal(self):
+        """A server that returns fewer deals per page than requested must not drop the tail."""
+
+        def _deal(external_id: str) -> dict[str, Any]:
+            return {
+                "externalDealID": external_id,
+                "name": f"Deal {external_id}",
+                "status": "active",
+                "classID": 3,
+                "targeting": [],
+            }
+
+        pages = [
+            {"totalCount": 5, "deals": [_deal("IX-001"), _deal("IX-002")]},
+            {"totalCount": 5, "deals": [_deal("IX-003"), _deal("IX-004")]},
+            {"totalCount": 5, "deals": [_deal("IX-005")]},
+        ]
+        transport = _SequenceTransport([_make_response(200, page) for page in pages])
+        connector = _connector_with_transport(transport)
+        result = connector.fetch_deals(page_size=3)
+        assert result.successful == 5
+        assert [d["seller_deal_id"] for d in result.deals] == [
+            "IX-001",
+            "IX-002",
+            "IX-003",
+            "IX-004",
+            "IX-005",
+        ]
+        assert [r.url.params["pageOffset"] for r in transport.requests] == ["0", "1", "2"]
 
     def test_missing_total_count_keeps_paging_until_short_page(self):
         """A response without totalCount must not silently end pagination after page 1."""
@@ -853,6 +909,31 @@ class TestFetchDealsErrorHandling:
         with pytest.raises(SSPConnectionError):
             connector.fetch_deals()
 
+    @pytest.mark.parametrize("status_code", [400, 404, 409, 422])
+    def test_other_4xx_raises_ssp_connection_error(self, status_code):
+        """A 4xx without its own handling raises instead of importing 0 deals."""
+        transport = _MockTransport(_make_response(status_code, {"message": "bad request"}))
+        connector = _connector_with_transport(transport)
+        with pytest.raises(SSPConnectionError) as exc_info:
+            connector.fetch_deals()
+        assert exc_info.value.status_code == status_code
+        assert "bad request" in str(exc_info.value)
+
+    def test_non_json_body_raises_ssp_connection_error(self):
+        """An unparseable 200 body is wrapped in SSPConnectionError, not a bare JSONDecodeError."""
+        transport = _MockTransport(httpx.Response(200, content=b"<html>gateway</html>"))
+        connector = _connector_with_transport(transport)
+        with pytest.raises(SSPConnectionError) as exc_info:
+            connector.fetch_deals()
+        assert exc_info.value.status_code == 200
+
+    def test_non_object_json_body_raises_ssp_connection_error(self):
+        """A JSON body that is not an object raises SSPConnectionError."""
+        transport = _MockTransport(httpx.Response(200, json=[{"externalDealID": "IX-001"}]))
+        connector = _connector_with_transport(transport)
+        with pytest.raises(SSPConnectionError):
+            connector.fetch_deals()
+
     def test_network_error_raises_ssp_connection_error(self):
         """Network-level errors are wrapped in SSPConnectionError."""
 
@@ -897,6 +978,18 @@ class TestTestConnection:
     def test_connection_auth_failure_returns_false(self):
         """test_connection() returns False (not raises) on 401."""
         transport = _MockTransport(_make_response(401, {"error": "Unauthorized"}))
+        connector = _connector_with_transport(transport)
+        assert connector.test_connection() is False
+
+    def test_connection_unhandled_4xx_returns_false(self):
+        """test_connection() returns False (not raises) on 404."""
+        transport = _MockTransport(_make_response(404, {"message": "Not Found"}))
+        connector = _connector_with_transport(transport)
+        assert connector.test_connection() is False
+
+    def test_connection_non_json_body_returns_false(self):
+        """test_connection() returns False (not raises) on an unparseable body."""
+        transport = _MockTransport(httpx.Response(200, content=b"not json"))
         connector = _connector_with_transport(transport)
         assert connector.test_connection() is False
 
