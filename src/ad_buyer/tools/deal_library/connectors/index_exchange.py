@@ -489,8 +489,9 @@ class IndexExchangeConnector(SSPConnector):
             "pageOffset": page_offset,
             "pageSize": page_size,
         }
-        # Only add status/classIDs/accountIDs params when filtering — avoids
-        # sending ?status=all which some APIs treat as a literal filter value.
+        # Only send the filters that are set. "all" is this connector's "no filter" status, not an
+        # API value: the deals API rejects status=all with a 400 and, with no status, returns
+        # every status but draft.
         if status_filter and status_filter != "all":
             params["status"] = status_filter
         if class_ids:
