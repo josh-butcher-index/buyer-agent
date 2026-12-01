@@ -149,7 +149,7 @@ Three exception types are defined in `ssp_connector_base.py`:
 |-----------|---------|------------|
 | `SSPAuthError` | HTTP 401 or 403 | `status_code` |
 | `SSPRateLimitError` | HTTP 429 | `retry_after` (seconds, from `Retry-After` header) |
-| `SSPConnectionError` | HTTP 5xx, network timeout, DNS failure (Index Exchange: also any other HTTP status >= 400 and an unparseable body) | `status_code` |
+| `SSPConnectionError` | HTTP 5xx, network timeout, DNS failure | `status_code` |
 
 `fetch_deals()` raises these exceptions rather than swallowing them. The caller (typically an MCP tool) is responsible for catching and surfacing errors to the AI assistant.
 
